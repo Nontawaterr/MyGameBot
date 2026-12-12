@@ -13,6 +13,9 @@ permalink: bitbot/changelog
 
 สร้างจาก `git log` ใหม่สุดอยู่บน
 
+## 1.1.1 (2026-12-12)
+- อัปเดตภาพปุ่ม Challenge ของ [[Modes/Even|even]] โหมด Farm เป็น `even/Farm/farm-1.png` ขนาด 158×137
+
 ## 1.1.0 (2026-11-12)
 - รีเฟรช GitHub Release วันที่ 2026-12-12 ด้วยภาพ `even/Farm/farm-1.png` ล่าสุดขนาด 147×36
 - อัปเดตภาพ `sougenbi/start.png` และ `even/Farm/farm-1.png` เป็นภาพล่าสุด
