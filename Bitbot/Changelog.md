@@ -5,7 +5,7 @@ tags:
 - mygamebot
 - release
 created: 2026-09-11
-updated: 2026-11-12
+updated: 2026-12-12
 permalink: bitbot/changelog
 ---
 
@@ -14,6 +14,7 @@ permalink: bitbot/changelog
 สร้างจาก `git log` ใหม่สุดอยู่บน
 
 ## 1.1.0 (2026-11-12)
+- รีเฟรช GitHub Release วันที่ 2026-12-12 ด้วยภาพ `even/Farm/farm-1.png` ล่าสุดขนาด 147×36
 - อัปเดตภาพ `sougenbi/start.png` และ `even/Farm/farm-1.png` เป็นภาพล่าสุด
 - ปรับ `build.bat` ให้หยุดเมื่อ PyInstaller ล้มเหลวหรือไฟล์ output ถูกล็อก
 - ปรับ `make_release.bat` ให้สร้าง `release.json` และ SHA-256 ด้วย Python พร้อมหยุดเมื่อแพ็ก release ล้มเหลว

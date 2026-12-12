@@ -6,7 +6,7 @@ tags:
 - release
 - build
 created: 2026-09-11
-updated: 2026-11-12
+updated: 2026-12-12
 permalink: bitbot/project/build-and-release
 ---
 
@@ -27,6 +27,8 @@ permalink: bitbot/project/build-and-release
 > ทั้งสองไฟล์ใช้ `python` และ `pyinstaller` จาก PATH ให้ activate `.venv` ก่อน
 
 ตั้งแต่ `1.1.0` ทั้งสองสคริปต์จะคืน exit code ที่ไม่ใช่ศูนย์เมื่อ build/package ล้มเหลว และ `make_release.bat` ใช้ Python สร้าง SHA-256 กับ JSON เพื่อลดปัญหา cmdlet ต่างกันระหว่าง PowerShell environments
+
+GitHub Release `v1.1.0` ถูก rebuild และแทนที่ asset ล่าสุดเมื่อ 2026-12-12 เพื่อรวม `even/Farm/farm-1.png` ขนาด 147×36
 
 ## ไฟล์ที่ bundle เข้า exe
 `assets`, `sougenbi`, `realm`, `yonder`, `even`, `draft`, `config.json`
