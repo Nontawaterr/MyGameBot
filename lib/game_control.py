@@ -115,31 +115,26 @@ class GameControl:
         if template is None:
             return (None, 0.0) if return_score else None
 
-        # Capture screen
-        screen = self.background_screenshot()
+        return self.find_template(template, threshold, return_score)
 
-        # Convert to BGR if necessary (OpenCV uses BGR)
-        # Note: background_screenshot returns BGRA or BGR depending on processing
-        # Let's ensure both are compatible.
+    def find_template(self, template, threshold=0.8, return_score=False):
+        """Find a decoded BGR template and return its center in window coordinates."""
+        screen = self.background_screenshot()
+        height, width = template.shape[:2]
+        if height > screen.shape[0] or width > screen.shape[1]:
+            return (None, 0.0) if return_score else None
 
         # Match template
         result = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
-        min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
 
         pos = None
         if max_val >= threshold:
-            # Calculate center
-            h, w = template.shape[:2]
-            center_x = max_loc[0] + w // 2
-            center_y = max_loc[1] + h // 2
-            pos = (center_x, center_y)
+            pos = (max_loc[0] + width // 2, max_loc[1] + height // 2)
 
         if return_score:
             return (pos, float(max_val))
-        if pos:
-            return pos
-
-        return None
+        return pos
 
     def click(self, x, y):
         """

@@ -1,9 +1,25 @@
+import base64
 import json
 import os
 import sys
 import threading
 import time
+import tkinter as tk
+from queue import Empty, Queue
+from tkinter import filedialog, messagebox
 
+import cv2
+
+from lib.even_template import (
+    crop_template,
+    encode_png,
+    even_template_path,
+    read_override,
+    read_template,
+    save_template,
+    selection_bounds,
+    validate_template,
+)
 from lib.game_control import GameControl
 from lib.updater import migrate_update_exe_name, start_update_check
 from lib.version import APP_VERSION
@@ -49,8 +65,13 @@ BONDLING_SUB_MODES = {"farm": "ฟาม", "catch": "จับ"}
 # Even sub-modes (key -> button label) and the templates each one clicks
 EVEN_SUB_MODES = {"farm": "Farm", "activity": "Activity"}
 EVEN_SUB_TEMPLATES = {
-    "farm": ("farm-1",),
-    "activity": ("activity-1", "roll", "activity-2", "activity-3"),
+    "farm": {"farm-1": "Challenge (Farm)"},
+    "activity": {
+        "activity-1": "Go (ลูกเต๋า)",
+        "roll": "Roll",
+        "activity-2": "Challenge",
+        "activity-3": "วงกลมบนกระดาน",
+    },
 }
 EVEN_CONTINUE_KEYS = ("continue-1", "continue-2")
 
@@ -82,6 +103,76 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
+class EvenImageDialog(ctk.CTkToplevel):
+    """Select a template on a preview while preserving the source pixels."""
+
+    def __init__(self, parent, label, image, on_save, select_all=False):
+        super().__init__(parent)
+        self.title(f"เลือกภาพปุ่ม {label}")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.image = image
+        self.on_save = on_save
+
+        height, width = image.shape[:2]
+        scale = min(1, (self.winfo_screenwidth() - 100) / width, (self.winfo_screenheight() - 220) / height)
+        self.preview_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+        preview = cv2.resize(image, self.preview_size, interpolation=cv2.INTER_AREA)
+        self.photo = tk.PhotoImage(master=self, data=base64.b64encode(encode_png(preview)), format="png")
+
+        ctk.CTkLabel(self, text="ลากกรอบครอบปุ่มที่ให้บอทกด แล้วกดบันทึกภาพ").pack(padx=16, pady=(10, 4))
+        self.canvas = tk.Canvas(self, width=self.preview_size[0], height=self.preview_size[1], highlightthickness=0)
+        self.canvas.pack(padx=12)
+        self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
+        self.canvas.bind("<ButtonPress-1>", self._begin_selection)
+        self.canvas.bind("<B1-Motion>", self._move_selection)
+        self.canvas.bind("<ButtonRelease-1>", self._finish_selection)
+        self.bounds = (0, 0, *self.preview_size) if select_all else (0, 0, 0, 0)
+        self.rectangle = self.canvas.create_rectangle(*self.bounds, outline="#33e69c", width=2)
+        self.drag_start = (0, 0)
+
+        self.selection_label = ctk.CTkLabel(self, text="")
+        self.selection_label.pack(pady=(4, 0))
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.pack(pady=(4, 12))
+        self.save_button = ctk.CTkButton(buttons, text="บันทึกภาพ", width=110, command=self._save)
+        self.save_button.pack(side="left", padx=4)
+        ctk.CTkButton(buttons, text="ยกเลิก", width=110, command=self.destroy).pack(side="left", padx=4)
+        self._update_selection()
+
+    def _begin_selection(self, event):
+        self.drag_start = (event.x, event.y)
+        self._move_selection(event)
+
+    def _move_selection(self, event):
+        self.bounds = selection_bounds(self.drag_start, (event.x, event.y), self.preview_size)
+        self.canvas.coords(self.rectangle, *self.bounds)
+        self.save_button.configure(state="disabled")
+
+    def _finish_selection(self, event):
+        self._move_selection(event)
+        self._update_selection()
+
+    def _update_selection(self):
+        try:
+            selected = crop_template(self.image, self.bounds, self.preview_size)
+            height, width = selected.shape[:2]
+            self.selection_label.configure(text=f"ขนาดกรอบ {width} × {height} พิกเซล")
+            self.save_button.configure(state="normal" if min(width, height) >= 8 else "disabled")
+        except ValueError as error:
+            self.selection_label.configure(text=str(error))
+            self.save_button.configure(state="disabled")
+
+    def _save(self):
+        try:
+            self.on_save(crop_template(self.image, self.bounds, self.preview_size))
+        except (OSError, ValueError, cv2.error) as error:
+            messagebox.showerror("บันทึกภาพไม่ได้", str(error), parent=self)
+            return
+        self.destroy()
+
+
 class BotGUI:
     def __init__(self, root):
         self.root = root
@@ -91,6 +182,8 @@ class BotGUI:
 
         self.bot = None
         self.config = None
+        self.even_image_busy = False
+        self.even_image_exists = False
 
         # Per-mode state: running flag, thread, and UI widgets
         self.modes = {}
@@ -106,6 +199,7 @@ class BotGUI:
 
         self.setup_ui()
         self.load_configuration()
+        self._refresh_even_image()
 
     # ------------------------------------------------------------------
     # UI helpers
@@ -174,6 +268,9 @@ class BotGUI:
         mode["start_btn"] = start_btn
         mode["stop_btn"] = stop_btn
         mode["sub_mode"] = sub_mode
+        if mode_name == "even":
+            self._create_even_image_controls(tab)
+            sub_mode.configure(command=self._refresh_even_image)
 
     def setup_ui(self):
         # Header Frame
@@ -190,13 +287,146 @@ class BotGUI:
 
         # Tab Control
         self.tab_control = ctk.CTkTabview(self.root, height=200)
-        self.tab_control.pack(fill="x", padx=20, pady=10)
+        self.tab_control.pack(fill="both", expand=True, padx=20, pady=10)
         for name in MODE_NAMES:
             self.tab_control.add(name)
 
         # Create identical UI for each tab
         for name in MODE_NAMES:
             self._create_mode_tab(name)
+
+    def _create_even_image_controls(self, tab):
+        image_frame = ctk.CTkFrame(tab)
+        image_frame.pack(pady=(0, 6))
+        controls = ctk.CTkFrame(image_frame, fg_color="transparent")
+        controls.pack(padx=8, pady=(4, 2))
+        self.activity_image_menu = ctk.CTkOptionMenu(
+            controls, width=165, height=26, values=list(EVEN_SUB_TEMPLATES["activity"].values()),
+            command=self._refresh_even_image,
+        )
+        self.even_image_label = ctk.CTkLabel(controls, text="")
+        self.even_image_label.pack(side="left", padx=6)
+
+        buttons = ctk.CTkFrame(image_frame, fg_color="transparent")
+        buttons.pack(padx=8, pady=(0, 6))
+        self.even_capture_btn = ctk.CTkButton(buttons, text="จับภาพจากเกม", command=self._capture_even_image)
+        self.even_import_btn = ctk.CTkButton(buttons, text="เลือกไฟล์ภาพ", command=self._import_even_image)
+        self.even_reset_btn = ctk.CTkButton(buttons, text="ลบภาพที่ตั้งเอง", command=self._reset_even_image)
+        for button in (self.even_capture_btn, self.even_import_btn, self.even_reset_btn):
+            button.pack(side="left", padx=4)
+
+    def _update_even_controls(self):
+        even = self.modes["even"]
+        worker_active = even["thread"] is not None and even["thread"].is_alive()
+        can_edit = not (even["running"] or worker_active or self.even_image_busy)
+        state = "normal" if can_edit else "disabled"
+        even["start_btn"].configure(state=state)
+        even["sub_mode"].configure(state=state)
+        self.activity_image_menu.configure(state=state)
+        self.even_capture_btn.configure(state=state)
+        self.even_import_btn.configure(state=state)
+        self.even_reset_btn.configure(state=state if self.even_image_exists else "disabled")
+
+    def _selected_even_image(self):
+        sub_key = self._selected_sub_mode("even")
+        choices = EVEN_SUB_TEMPLATES[sub_key]
+        if sub_key == "activity":
+            selected = self.activity_image_menu.get()
+            key = next(key for key, label in choices.items() if label == selected)
+        else:
+            key = next(iter(choices))
+        return even_template_path(sub_key, key), choices[key]
+
+    def _refresh_even_image(self, _selection=None):
+        is_activity = self._selected_sub_mode("even") == "activity"
+        if is_activity:
+            self.activity_image_menu.pack(side="left", before=self.even_image_label, padx=(0, 6))
+        else:
+            self.activity_image_menu.pack_forget()
+
+        path, _ = self._selected_even_image()
+        image, self.even_image_exists = read_override(path)
+        if image is not None:
+            height, width = image.shape[:2]
+            text = f"ภาพที่ตั้งเอง ({width} × {height})"
+        elif self.even_image_exists:
+            text = "เปิดภาพที่ตั้งเองไม่ได้ กำลังใช้ภาพเริ่มต้น"
+        else:
+            text = "ภาพเริ่มต้น"
+        self.even_image_label.configure(text=text if is_activity else f"ภาพปุ่ม Farm · {text}")
+        self._update_even_controls()
+
+    def _set_even_image_busy(self, busy):
+        self.even_image_busy = busy
+        self._update_even_controls()
+
+    def _capture_even_image(self):
+        window_title = (self.config or {}).get("window_title")
+        if not window_title:
+            messagebox.showerror("จับภาพไม่ได้", "กรุณาตรวจสอบ config.json", parent=self.root)
+            return
+        path, label = self._selected_even_image()
+        self._set_even_image_busy(True)
+        result = Queue()
+
+        def capture_window():
+            try:
+                image = GameControl(window_title).background_screenshot()
+                validate_template(image)
+                result.put(image)
+            except Exception as error:
+                result.put(error)
+
+        def show_capture():
+            try:
+                captured = result.get_nowait()
+            except Empty:
+                self.root.after(50, show_capture)
+                return
+            try:
+                if isinstance(captured, Exception):
+                    messagebox.showerror("จับภาพไม่ได้", str(captured), parent=self.root)
+                else:
+                    self._preview_even_image(path, label, captured)
+            finally:
+                self._set_even_image_busy(False)
+
+        threading.Thread(target=capture_window, daemon=True).start()
+        self.root.after(50, show_capture)
+
+    def _import_even_image(self):
+        path, label = self._selected_even_image()
+        self._set_even_image_busy(True)
+        try:
+            filename = filedialog.askopenfilename(
+                parent=self.root,
+                title=f"เลือกภาพปุ่ม {label}",
+                filetypes=[("PNG / JPG", ("*.png", "*.jpg", "*.jpeg"))],
+            )
+            if filename:
+                self._preview_even_image(path, label, read_template(filename), select_all=True)
+        except (OSError, ValueError, cv2.error) as error:
+            messagebox.showerror("เปิดภาพไม่ได้", str(error), parent=self.root)
+        finally:
+            self._set_even_image_busy(False)
+
+    def _preview_even_image(self, path, label, image, select_all=False):
+        dialog = EvenImageDialog(self.root, label, image, lambda selected: save_template(path, selected), select_all)
+        dialog.wait_visibility()
+        dialog.grab_set()
+        dialog.focus_set()
+        self.root.wait_window(dialog)
+        self._refresh_even_image()
+
+    def _reset_even_image(self):
+        path, label = self._selected_even_image()
+        if not messagebox.askyesno("ลบภาพที่ตั้งเอง", f"กลับไปใช้ภาพเริ่มต้นสำหรับ {label}?", parent=self.root):
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            messagebox.showerror("ลบภาพไม่ได้", str(error), parent=self.root)
+        self._refresh_even_image()
 
     # ------------------------------------------------------------------
     # Configuration
@@ -240,6 +470,10 @@ class BotGUI:
         mode = self.modes[mode_name]
         if mode["running"]:
             return
+        if mode_name == "even" and (
+            self.even_image_busy or (mode["thread"] is not None and mode["thread"].is_alive())
+        ):
+            return
         if not self.config:
             self.log_message("✗ กรุณาตรวจสอบไฟล์ config.json")
             return
@@ -254,6 +488,8 @@ class BotGUI:
         target = self._get_run_target(mode_name)
         mode["thread"] = threading.Thread(target=target, daemon=True)
         mode["thread"].start()
+        if mode_name == "even":
+            self._update_even_controls()
 
     def stop_mode(self, mode_name):
         mode = self.modes[mode_name]
@@ -264,8 +500,15 @@ class BotGUI:
         mode["start_btn"].configure(state="normal")
         mode["stop_btn"].configure(state="disabled")
         mode["status"].configure(text="● สถานะ: ปิด", text_color="#ff6b6b")
+        if mode_name == "even":
+            self._wait_for_even_worker()
 
         self.log_message(f"=== หยุดทำงานบอท {mode_name.capitalize()} ===")
+
+    def _wait_for_even_worker(self):
+        self._update_even_controls()
+        if self.modes["even"]["thread"].is_alive():
+            self.root.after(80, self._wait_for_even_worker)
 
     def _selected_sub_mode(self, mode_name):
         """Key of the sub-mode picked in the tab's segmented button (read on the Tk thread)."""
@@ -431,16 +674,18 @@ class BotGUI:
             self.log_message(f"✗ ข้อผิดพลาด: {e!s}")
             self.root.after(0, lambda: self.stop_mode(mode_name))
 
-    def _click_shared(self, templates, threshold):
+    def _click_shared(self, bot, mode, threshold):
         """Click every visible shared template (accept, dismiss, done1, donee)."""
         for key in self.config.get("shared_templates", {}):
-            path = templates.get(key)
+            if not mode["running"]:
+                return
+            path = mode["templates"].get(key)
             if not path:
                 continue
-            pos = self.bot.find_image(path, threshold)
-            if pos:
+            pos = bot.find_image(path, threshold)
+            if pos and mode["running"]:
                 self.log_message(f"✓ พบปุ่ม {key.capitalize()} ที่ตำแหน่ง {pos}")
-                self.bot.background_click(pos[0], pos[1])
+                bot.background_click(*pos)
                 time.sleep(0.5)
 
     def _run_even(self, sub_key):
@@ -452,14 +697,20 @@ class BotGUI:
         """
         mode_name = "even"
         try:
-            self._ensure_bot()
+            # The game window may have been closed and reopened since capture.
+            bot = GameControl(self.config["window_title"])
             mode = self.modes[mode_name]
             templates = mode["templates"]
             threshold = self.config["confidence_threshold"]
-            sub_keys = EVEN_SUB_TEMPLATES[sub_key]
+            sub_keys = tuple(EVEN_SUB_TEMPLATES[sub_key])
             sub_label = EVEN_SUB_MODES[sub_key]
+            overrides = {}
+            for key in sub_keys:
+                image, _ = read_override(even_template_path(sub_key, key))
+                if image is not None:
+                    overrides[key] = image
 
-            missing = [key for key in sub_keys + EVEN_CONTINUE_KEYS if key not in templates]
+            missing = [key for key in sub_keys + EVEN_CONTINUE_KEYS if key not in templates and key not in overrides]
             if missing:
                 self.log_message(f"✗ ไม่พบ even_templates: {', '.join(missing)} ใน config.json")
                 self.root.after(0, lambda: self.stop_mode(mode_name))
@@ -469,20 +720,27 @@ class BotGUI:
                 self.log_message(f"กำลังสแกน Even ({sub_label})...")
 
                 # shared popups can show up at any point
-                self._click_shared(templates, threshold)
+                self._click_shared(bot, mode, threshold)
 
                 for key in sub_keys:
-                    pos = self.bot.find_image(templates[key], threshold)
-                    if pos:
+                    if not mode["running"]:
+                        return
+                    if key in overrides:
+                        pos = bot.find_template(overrides[key], threshold)
+                    else:
+                        pos = bot.find_image(templates[key], threshold)
+                    if pos and mode["running"]:
                         self.log_message(f"✓ พบปุ่ม {key.capitalize()} ที่ตำแหน่ง {pos}")
-                        self.bot.background_click(pos[0], pos[1])
+                        bot.background_click(*pos)
                         time.sleep(0.5)
 
                 for key in EVEN_CONTINUE_KEYS:
-                    pos = self.bot.find_image(templates[key], threshold)
-                    if pos:
+                    if not mode["running"]:
+                        return
+                    pos = bot.find_image(templates[key], threshold)
+                    if pos and mode["running"]:
                         self.log_message(f"✓ พบปุ่ม {key.capitalize()} ที่ตำแหน่ง {pos}")
-                        self.bot.background_click(pos[0], pos[1])
+                        bot.background_click(*pos)
                         time.sleep(0.5)
                         break
 
